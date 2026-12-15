@@ -2014,13 +2014,17 @@ proc ::PETK::gui::initializeBiologicalPoreConfigurations {} {
     # Create global array to store pore configurations
     global ::PETK::gui::bioPoreConfigs
     
+    # membraneZOffset of each bundled pore: the centre of the hydrophobic core in the OPM database (Orientations of
+    # Proteins in Membranes; Lomize et al., Nucleic Acids Res. 2012, 40, D370), with the OPM structure aligned on the
+    # bundled PDB file (entries 6mrt, 1uun, 7ahl, 3x2r; OPM hydrophobic thickness 27.4, 40.7, 23.5, 25.6 A).
+    # The 40 A slab then spans the hydrophobic core and the head groups. Earlier values: -53, -34, -43, -32 A.
     # Configuration for centered_6MRT.pdb
     set ::PETK::gui::bioPoreConfigs(centered_6MRT.pdb) {
         boxSizeX 202.0
         boxSizeY 202.0  
         boxSizeZ 215.0
         membraneThickness 40.0
-        membraneZOffset -53.0
+        membraneZOffset -59.2
         description "ClyA nanopore"
         autoCalculateBox 0
     }
@@ -2031,7 +2035,7 @@ proc ::PETK::gui::initializeBiologicalPoreConfigurations {} {
         boxSizeY 140.0
         boxSizeZ 172.0
         membraneThickness 40.0
-        membraneZOffset -34.0
+        membraneZOffset -34.7
         description "Mspa nanopore"
         autoCalculateBox 0
     }
@@ -2041,7 +2045,7 @@ proc ::PETK::gui::initializeBiologicalPoreConfigurations {} {
         boxSizeY 150.0
         boxSizeZ 198.0
         membraneThickness 40.0
-        membraneZOffset -43.0
+        membraneZOffset -45.1
         description "alpha-hemolysin nanopore"
         autoCalculateBox 0
     }
@@ -2051,7 +2055,7 @@ proc ::PETK::gui::initializeBiologicalPoreConfigurations {} {
         boxSizeY 128.0
         boxSizeZ 120.0
         membraneThickness 40.0
-        membraneZOffset -32.0
+        membraneZOffset -34.0
         description "CsgG nanopore"
         autoCalculateBox 0
     }
@@ -3673,17 +3677,21 @@ proc ::PETK::gui::validateBiologicalPoreConfiguration {} {
     puts "Membrane region: [format %.1f $membrane_bottom] to [format %.1f $membrane_top] Å"
     
     # ONLY CHECK: Does membrane extend outside pore Z range?
+    # Tolerance: the solver looks for pore atoms within 2 A of each grid plane of the slab (BiologicalPore in
+    # sem/pore_geometry.py), so a slab face up to 2 A beyond the outermost atom still meets the pore. The OPM-centred
+    # presets of alpha-hemolysin and ClyA end 1.2 and 0.9 A below the lowest atom.
+    set membrane_tolerance 2.0
     set membrane_extends_below 0
     set membrane_extends_above 0
     
-    if {$membrane_bottom < $pore_z_min} {
+    if {$membrane_bottom < [expr {$pore_z_min - $membrane_tolerance}]} {
         set membrane_extends_below 1
         set extension_below [expr $pore_z_min - $membrane_bottom]
         lappend warnings "Membrane extends [format %.1f $extension_below] Å below pore structure"
         incr issues_found
     }
     
-    if {$membrane_top > $pore_z_max} {
+    if {$membrane_top > [expr {$pore_z_max + $membrane_tolerance}]} {
         set membrane_extends_above 1
         set extension_above [expr $membrane_top - $pore_z_max]
         lappend warnings "Membrane extends [format %.1f $extension_above] Å above pore structure"
