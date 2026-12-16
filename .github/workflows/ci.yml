@@ -13,8 +13,8 @@ on:
     branches: [main]
 
 jobs:
-  lint-and-import:
-    name: lint + import smoke test
+  lint:
+    name: lint (flake8)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -28,30 +28,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install (pip-only deps; skip DOLFINx stack)
+      - name: Install flake8
         run: |
           python -m pip install --upgrade pip
-          # Install only the pip-installable core. DOLFINx requires conda-forge
-          # and is exercised in the conda job below.
-          pip install "numpy>=1.23" "scipy>=1.9" "numba>=0.56" \
-                      "MDAnalysis>=2.3" "biopython>=1.81" "gridDataFormats>=1.0.1"
-          pip install flake8 pytest
+          pip install flake8
 
+      # `import sem` needs DOLFINx (sem/__init__.py imports vertical_movement_sem), so every import
+      # and the tests run in the conda job below; this job checks syntax and undefined names only.
       - name: Lint (flake8, syntax + undefined names only)
         run: |
-          flake8 sem --count --select=E9,F63,F7,F82 --show-source --statistics
-
-      - name: Import smoke test
-        run: |
-          python -c "import sem; print('sem imported OK, version:', getattr(sem, '__version__', 'unknown'))"
-
-      - name: Run pytest if tests/ exists
-        run: |
-          if [ -d tests ]; then pytest -q; else echo "no tests/ directory yet — skipping"; fi
+          flake8 sem tests --count --select=E9,F63,F7,F82 --show-source --statistics
 
   conda-build:
-    name: conda env (DOLFINx) build check
+    name: conda env (DOLFINx) build check + tests
     runs-on: ubuntu-latest
+    env:
+      # MPICH talks to UCX, which on some runner machines picks the RDMA transport of the virtual network
+      # card (ud_verbs/mana_0) and aborts MPI_Init ("Address not valid"). One-machine runs need shared
+      # memory and TCP only.
+      UCX_TLS: self,sm,tcp
     steps:
       - uses: actions/checkout@v6
 
@@ -71,4 +66,9 @@ jobs:
         shell: bash -el {0}
         run: |
           python -c "import dolfinx, mpi4py, petsc4py; print('FEM stack OK')"
-          python -c "import sem; print('sem package OK')"
+          python -c "import sem; print('sem package OK, version:', getattr(sem, '__version__', 'unknown'))"
+
+      # tests/test_gpu_solver.py skips itself when torch is not installed (environment.yml has no torch)
+      - name: Run pytest
+        shell: bash -el {0}
+        run: pytest -q -rs tests
