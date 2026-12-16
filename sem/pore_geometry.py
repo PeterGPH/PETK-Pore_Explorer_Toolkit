@@ -599,10 +599,11 @@ class BiologicalPore(BasePore):
                 SEARCH_LENGTH = 2  # Same as gen_dist.py
                 max_search_radius = cutoff  # User's modification
                 
-                # Apply translation to match gen_dist.py workflow
-                # gen_dist.py translates atoms by subtracting lower bounds
-                center_coords = np.array([center_x, center_y, center_z])
-                translated_pore_positions = pore_positions - center_coords
+                # Shift atoms and grid points by the lower corner of the grid above, so that both lie in
+                # [0, Lm] x [0, Wm] x [0, Hm], the coordinate space the spatial hash below assumes
+                # (gen_dist.py subtracts the lower bounds of the box in the same way).
+                lower_corner = np.array([-Lm / 2., -Wm / 2., -Hm / 2.])
+                translated_pore_positions = pore_positions - lower_corner
                 
                 # Set up spatial hashing like gen_dist.py
                 cell_size = cutoff / SEARCH_LENGTH
@@ -638,8 +639,8 @@ class BiologicalPore(BasePore):
                 val3d_flat = np.full(len(grid_coords), cutoff, dtype=np.float32)
                 
                 for grid_idx, grid_coord in enumerate(grid_coords):
-                    # Translate grid coordinate to match gen_dist.py coordinate system
-                    translated_coord = grid_coord  # Already centered around origin
+                    # The same shift as the atoms (the grid itself is centred on the origin)
+                    translated_coord = grid_coord - lower_corner
                     
                     # Find which cell this grid point belongs to
                     cell_loc_x = min(int(translated_coord[0] / cell_size), cell_num_x - 1) if cell_num_x > 0 else 0
