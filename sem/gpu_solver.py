@@ -294,6 +294,17 @@ def flux_current(L, u, voltage):
     return (wt * (voltage - u[:, :nx, :ny, -1].to(torch.float64))).sum((1, 2))
 
 
+def relative_residual(L, b, x):
+    """||b - A x|| / ||b|| per case, in float64 (a convergence check of a fixed-iteration solve)."""
+    d = torch.float64
+    L = {k: v.to(d) for k, v in L.items()}
+    b, x = b.to(d), x.to(d)
+    red = (1, 2, 3)
+    num = torch.sqrt(((b - apply(L, x)) ** 2).sum(red))
+    den = torch.sqrt((b ** 2).sum(red))
+    return num / torch.clamp(den, min=torch.finfo(d).tiny)
+
+
 def pcg(levels, factors, b, x, iters, current=None, track=False):
     """Fixed-iteration multigrid-preconditioned CG; with track, records current(x) per iteration."""
     L, red = levels[0], (1, 2, 3)
@@ -515,10 +526,14 @@ class GPUSolver:
         L0 = self._fine(base.reshape(1, len(offsets), *self.grid.n))
         levels, factors = setup_hierarchy(L0)
         b = rhs(L0, self.voltage)
-        self.phi0, _ = pcg(levels, factors, b, torch.zeros_like(b), open_iters)
+        self.open_iters = int(open_iters)
+        self.phi0, _ = pcg(levels, factors, b, torch.zeros_like(b), self.open_iters)
         self.open_current = float(self._current(L0, self.phi0)[0])
+        self.open_residual = float(relative_residual(L0, b, self.phi0)[0])
+        self.last_residual = None
         self._sync()
         self.timing["open_pore_s"] = time.time() - t1
+        self.timing["open_residual"] = self.open_residual
 
     # ------------------------------------------------------------ helpers
     def _sync(self):
@@ -632,6 +647,7 @@ class GPUSolver:
                             lambda u: self._current(L, phi(u)), track)
         full = phi(psi)
         current = self._current(L, full)
+        self.last_residual = relative_residual(L, rhs(L, self.voltage), full)  # ||b - A phi|| / ||b||
         return (current, hist, full) if return_phi else (current, hist)
 
     def solve_cases(self, cases, batch_size=64, keep_phi=()):
@@ -647,6 +663,7 @@ class GPUSolver:
         notes = [None] * n_all
         t_sig = np.zeros(n_all)
         t_solve = np.zeros(n_all)
+        resid = np.full(n_all, np.nan)
         phis = {}
         for s in range(0, n_all, batch_size):
             idx = list(range(s, min(s + batch_size, n_all)))
@@ -660,16 +677,26 @@ class GPUSolver:
             want = any(i in keep_phi for i in idx)
             out = self.solve(sig, return_phi=want)
             cur = out[0].cpu().numpy()
+            res_b = self.last_residual.cpu().numpy()
             self._sync()
             t2 = time.time()
             for j, i in enumerate(idx):
                 notes[i] = note[j]
                 currents[i] = np.nan if note[j] else cur[j]
+                resid[i] = np.nan if note[j] else res_b[j]
                 t_sig[i] = (t1 - t0) / len(idx)
                 t_solve[i] = (t2 - t1) / len(idx)
                 if want and i in keep_phi and not note[j]:
                     phis[i] = GridPotential(self.grid, self.vertex_potential(out[2][j:j + 1])[0])
-        return {"currents": currents, "overlap": notes, "sigma_s": t_sig, "solve_s": t_solve, "phi": phis}
+        return {"currents": currents, "overlap": notes, "sigma_s": t_sig, "solve_s": t_solve,
+                "residual": resid, "phi": phis}
+
+    def record_residuals(self, residual):
+        """Store the largest and median per-case relative residual in self.timing."""
+        r = np.asarray(residual, dtype=float)
+        r = r[np.isfinite(r)]
+        if r.size:
+            self.timing.update(max_residual=float(r.max()), median_residual=float(np.median(r)))
 
     def run(self, rotation_matrices, batch_size=64):
         """Currents (nA) at the last z position for each rotation matrix, in order."""
@@ -677,6 +704,7 @@ class GPUSolver:
         res = self.solve_cases([(R, None) for R in rotation_matrices], batch_size)
         self.timing.update(sigma_s=float(res["sigma_s"].sum()), solve_s=float(res["solve_s"].sum()),
                            n=len(rotation_matrices), run_s=time.time() - t0)
+        self.record_residuals(res["residual"])
         return res["currents"]
 
     # ------------------------------------------------------------ the `run` mode
@@ -707,6 +735,9 @@ class GPUSolver:
             if i in res["phi"]:
                 export_arbd_grids(sem, res["phi"][i], float(z[i]), arbd)
         simulation_time = time.time() - t_sim
+        self.timing.update(sigma_s=float(res["sigma_s"].sum()), solve_s=float(res["solve_s"].sum()),
+                           n=len(z), run_s=simulation_time)
+        self.record_residuals(res["residual"])
         return write_run_outputs(sem, z, res, self.open_current, self.timing["open_pore_s"],
                                  simulation_time, time.time() - t_start + self.timing["prepare_s"])
 

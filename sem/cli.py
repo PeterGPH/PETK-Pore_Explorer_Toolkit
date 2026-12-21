@@ -61,6 +61,7 @@ def create_sem_from_config(config, prepare_analyte=True, *, gmsh_center_mode_ove
     
     # Type-specific parameters
     corner_radius = pore_geom.get("corner_radius", 0.0)
+    wall_profile = pore_geom.get("wall_profile", "sem")
     outer_radius = pore_geom.get("outer_radius", None)
     semi_axis_a = pore_geom.get("semi_axis_a", None)
     semi_axis_b = pore_geom.get("semi_axis_b", None)
@@ -100,6 +101,7 @@ def create_sem_from_config(config, prepare_analyte=True, *, gmsh_center_mode_ove
     gmsh_random_seed = sim.get("gmsh_random_seed", None)
     gmsh_random_factor = sim.get("gmsh_random_factor", None)
     save_mesh_xdmf = sim.get("save_mesh_xdmf", False)
+    petsc_options = sim.get("petsc_options", None)
     if gmsh_center_mode_override is not None:
         gmsh_fine_center_mode = gmsh_center_mode_override
         if gmsh_center_mode_override == "origin":
@@ -159,6 +161,7 @@ def create_sem_from_config(config, prepare_analyte=True, *, gmsh_center_mode_ove
         top_radius=top_radius,
         bottom_radius=bottom_radius,
         corner_radius=corner_radius,
+        wall_profile=wall_profile,
         biological_pore_pdb=biological_pore_pdb,
         bin_file_path=bin_file_path,
         mask_radius=mask_radius,
@@ -201,6 +204,7 @@ def create_sem_from_config(config, prepare_analyte=True, *, gmsh_center_mode_ove
         overlap_distance_threshold=overlap_distance_threshold,
         bin_file_units=bin_file_units,
         arbd_export=arbd_export_cfg,
+        petsc_options=petsc_options,
     )
     
     if rank == 0:
@@ -233,6 +237,8 @@ def _add_backend_arguments(parser: argparse.ArgumentParser):
     parser.add_argument('--gpu-iters', type=int, default=None,
                         help='Multigrid-preconditioned CG iterations per solve '
                              '(default: 14 for the flux current, 8 for the power current)')
+    parser.add_argument('--gpu-open-iters', type=int, default=100,
+                        help='Multigrid-preconditioned CG iterations of the open-pore solve (default: 100)')
     parser.add_argument('--gpu-device', default='cuda', help='Torch device for the GPU backend (default: cuda)')
     parser.add_argument('--gpu-dtype', choices=['float32', 'float64'], default=None,
                         help='Precision of the GPU solve (default: float64 for the flux current, '
@@ -256,19 +262,32 @@ def _gpu_solver(config: dict, args: argparse.Namespace, prepare_analyte: bool = 
 
     dtype = {"float64": torch.float64, "float32": torch.float32}.get(args.gpu_dtype)
     solver = GPUSolver(config, device=args.gpu_device, dtype=dtype, iters=args.gpu_iters,
-                       compile=args.gpu_compile, method=args.gpu_method, current=args.gpu_current,
-                       prepare_analyte=prepare_analyte)
+                       open_iters=args.gpu_open_iters, compile=args.gpu_compile, method=args.gpu_method,
+                       current=args.gpu_current, prepare_analyte=prepare_analyte)
     logger.info("GPU backend: method %s, current %s, %s, %d iterations, grid %s cells",
                 solver.method, solver.current, str(solver.dtype).replace("torch.", ""), solver.iters,
                 solver.grid.n)
-    logger.info("Open pore current: %.6e nA", solver.open_current)
+    logger.info("Open pore current: %.6e nA (relative residual %.2e after %d iterations)",
+                solver.open_current, solver.open_residual, solver.open_iters)
     return solver
 
 
 def _gpu_timing(solver, args: argparse.Namespace) -> dict:
-    return dict(solver.timing, grid=list(solver.grid.n), iters=solver.iters, batch=args.gpu_batch,
-                dtype=str(solver.dtype).replace("torch.", ""), device=args.gpu_device,
-                compiled=args.gpu_compile, method=solver.method, current=solver.current)
+    """Timing, residuals and peak memory of a GPU-backend run (written as gpu_timing.json)."""
+    import numpy as np
+    import torch
+    from .utils import peak_rss_gb
+
+    info = dict(solver.timing, grid=list(solver.grid.n), spacing=[float(h) for h in solver.grid.h],
+                cells=int(np.prod(solver.grid.n)), iters=solver.iters, open_iters=solver.open_iters,
+                batch=args.gpu_batch, dtype=str(solver.dtype).replace("torch.", ""), device=args.gpu_device,
+                compiled=args.gpu_compile, method=solver.method, current=solver.current,
+                peak_rss_gb=peak_rss_gb())
+    if solver.device.type == "cuda":
+        info.update(gpu_name=torch.cuda.get_device_name(solver.device),
+                    gpu_peak_allocated_gb=torch.cuda.max_memory_allocated(solver.device) / 1e9,
+                    gpu_peak_reserved_gb=torch.cuda.max_memory_reserved(solver.device) / 1e9)
+    return info
 
 
 def _run_rotation_scan_gpu(base_config: dict, rotations, args: argparse.Namespace):
@@ -305,6 +324,7 @@ def _run_rotation_scan_gpu(base_config: dict, rotations, args: argparse.Namespac
             logger.warning("%d of %d (orientation, z) cases rejected by prevent_analyte_overlap", skipped, len(cases))
         solver.timing.update(sigma_s=float(res["sigma_s"].sum()), solve_s=float(res["solve_s"].sum()),
                              n=len(cases))
+        solver.record_residuals(res["residual"])
     solver.timing["run_s"] = time.time() - t0
     with open(output_dir / "rotation_results.csv", "w", newline="") as handle:
         writer = csv.writer(handle)
@@ -588,6 +608,7 @@ def _report_open_pore(sem, open_current):
         print(f"Pore radius: {sem.pore_radius:.1f} Å")
         if sem.corner_radius > 0:
             print(f"Corner radius: {sem.corner_radius:.1f} Å")
+        print(f"Wall profile: {sem.wall_profile}")
     elif sem.pore_type == "double_cone":
         print(f"Inner radius: {sem.pore_radius:.1f} Å")
         print(f"Outer radius: {sem.outer_radius:.1f} Å")
@@ -613,6 +634,7 @@ def _report_open_pore(sem, open_current):
             f.write(f"# Pore radius: {sem.pore_radius:.1f} Angstrom\n")
             if sem.corner_radius > 0:
                 f.write(f"# Corner radius: {sem.corner_radius:.1f} Angstrom\n")
+            f.write(f"# Wall profile: {sem.wall_profile}\n")
         elif sem.pore_type == "double_cone":
             f.write(f"# Inner radius: {sem.pore_radius:.1f} Angstrom\n")
             f.write(f"# Outer radius: {sem.outer_radius:.1f} Angstrom\n")
@@ -747,7 +769,10 @@ Pore Types:
             else:
                 solver.run_scan(batch_size=args.gpu_batch)
             if rank == 0:
-                logger.info("GPU timing: %s", _gpu_timing(solver, args))
+                timing = _gpu_timing(solver, args)
+                timing_path = Path(f"{solver.sem.output_prefix}_gpu_timing.json")
+                timing_path.write_text(json.dumps(timing, indent=2))
+                logger.info("GPU timing: %s (saved to %s)", timing, timing_path)
                 logger.info("Execution completed successfully!")
             return
         if getattr(args, "backend", "fem") == "gpu" and rank == 0:
@@ -771,9 +796,11 @@ Pore Types:
             
             # Calculate open pore current only
             try:
+                t_open = time.time()
                 open_current = sem.calculate_open_pore_current()
                 
                 _report_open_pore(sem, open_current)
+                sem.solver_summary(mode="open_pore", open_pore_time=time.time() - t_open)
                 
             except Exception as e:
                 if rank == 0:

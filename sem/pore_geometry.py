@@ -85,10 +85,41 @@ class BasePore(ABC):
         """Return representative grid spacing in Å if defined."""
         return None
 
+WALL_PROFILES = ("sem", "sharp")
+
+
+class _SharpWallConductivity:
+    """Conductivity of a sharp-walled pore, evaluated exactly at any points.
+
+    Bulk conductivity wherever the distance to the membrane solid is positive, and the pore's
+    membrane level (the same value the SEM ramp gives inside the solid) elsewhere. It replaces
+    the RegularGridInterpolator of the SEM profile, so the step is not smeared over a grid
+    spacing: each mesh cell (CPU) or sample point (GPU) sees the wall where it actually is.
+    Called like the interpolator, with an (..., 3) array of points.
+    """
+
+    def __init__(self, distance, bulk_conductivity, solid_conductivity):
+        self._distance = distance
+        self.bulk_conductivity = float(bulk_conductivity)
+        self.solid_conductivity = float(solid_conductivity)
+
+    def __call__(self, points):
+        P = np.asarray(points, dtype=float)
+        flat = P.reshape(-1, 3)
+        d = self._distance(flat[:, 0], flat[:, 1], flat[:, 2])
+        out = np.where(d > 0.0, self.bulk_conductivity, self.solid_conductivity)
+        return out.reshape(P.shape[:-1])
+
+
 class CylindricalPore(BasePore):
     def __init__(self, X, Y, Z, pore_radius, membrane_half_thickness, 
                  corner_radius=None, chamfer_depth=None, 
-                 bulk_conductivity=10.5, membrane_conductivity=0.0001):
+                 bulk_conductivity=10.5, membrane_conductivity=0.0001,
+                 wall_profile="sem"):
+        wall_profile = (wall_profile or "sem").lower()
+        if wall_profile not in WALL_PROFILES:
+            raise ValueError(f"wall_profile must be one of {WALL_PROFILES}, got {wall_profile!r}")
+        self.wall_profile = wall_profile
         self.X = X
         self.Y = Y
         self.Z = Z
@@ -101,8 +132,10 @@ class CylindricalPore(BasePore):
         self._interpolator = None  # Lazy
         self._local_pore_radius = None
 
-    def _compute_local_pore_radius(self):
-        base_radius = np.full_like(self.Z, self.pore_radius, dtype=float)
+    def _compute_local_pore_radius(self, Z=None):
+        """Pore radius at height Z (the grid's Z by default), widened by the corner chamfer."""
+        Z = self.Z if Z is None else np.asarray(Z, dtype=float)
+        base_radius = np.full_like(Z, self.pore_radius, dtype=float)
         if self.corner_radius is None or self.corner_radius <= 0:
             return base_radius
 
@@ -111,9 +144,9 @@ class CylindricalPore(BasePore):
             return base_radius
 
         edge_radius = self.pore_radius + self.corner_radius
-        z_edge_dist = np.maximum(self.membrane_half_thickness - np.abs(self.Z), 0.0)
+        z_edge_dist = np.maximum(self.membrane_half_thickness - np.abs(Z), 0.0)
         in_chamfer_zone = z_edge_dist < chamfer_depth
-        chamfer_progress = np.zeros_like(self.Z, dtype=float)
+        chamfer_progress = np.zeros_like(Z, dtype=float)
         chamfer_progress[in_chamfer_zone] = np.clip(
             z_edge_dist[in_chamfer_zone] / chamfer_depth, 0.0, 1.0
         )
@@ -125,7 +158,14 @@ class CylindricalPore(BasePore):
         )
         return local_radius
     
+    def _sharp_wall_distance(self, x, y, z):
+        return _distance_to_membrane(np.hypot(x, y), np.abs(z), self._compute_local_pore_radius(z),
+                                     self.membrane_half_thickness)
+
     def get_conductivity_interpolator(self):
+        if self._interpolator is None and self.wall_profile == "sharp":
+            self._interpolator = _SharpWallConductivity(
+                self._sharp_wall_distance, self.bulk_conductivity, self.get_membrane_conductivity())
         if self._interpolator is None:
             R = np.sqrt(self.X**2 + self.Y**2)
             local_pore_radius = self._compute_local_pore_radius()

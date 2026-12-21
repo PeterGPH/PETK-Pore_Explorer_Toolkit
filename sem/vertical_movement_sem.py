@@ -14,6 +14,16 @@ import dolfinx.fem as fem
 import dolfinx.mesh as mesh
 import dolfinx.io as io
 from dolfinx.fem.petsc import LinearProblem
+
+# PETSc options of the potential solve (prefix "sem_"); simulation.petsc_options in the config
+# overrides or adds keys. DOLFINx writes this dict over the PETSc options database, so the same
+# keys given in PETSC_OPTIONS have no effect.
+DEFAULT_PETSC_OPTIONS = {
+    "ksp_type": "gmres",
+    "pc_type": "hypre",
+    "ksp_rtol": 1e-10,
+    "ksp_max_it": 40000,
+}
 import ufl
 from mpi4py import MPI
 from petsc4py import PETSc
@@ -118,6 +128,7 @@ class VerticalMovementSEM:
                  top_radius=None,    # Top-face radius for conical pore (Å)
                  bottom_radius=None, # Bottom-face radius for conical pore (Å)
                  corner_radius=0.0,  # Corner radius for cylindrical pore (Å)
+                 wall_profile="sem",  # cylindrical pore wall: "sem" (conductivity ramp) or "sharp" (step)
                  biological_pore_pdb=None,  # Path to PDB file for biological pore
                  bin_file_path=None,  # Path to binary file for bin_file pore
                  bin_file_units="distance",  # How to interpret bin file values
@@ -161,7 +172,8 @@ class VerticalMovementSEM:
                  use_radius_overlap_check=False,
                  overlap_buffer=0.0,
                  overlap_distance_threshold=None,  # Overlap buffer (Å)
-                 arbd_export=None):  # dict from config["output"]["arbd_export"], or None to disable
+                 arbd_export=None,  # dict from config["output"]["arbd_export"], or None to disable
+                 petsc_options=None):  # dict merged over DEFAULT_PETSC_OPTIONS
         
         # Initialize MPI
         self.comm = MPI.COMM_WORLD
@@ -176,6 +188,7 @@ class VerticalMovementSEM:
         self.top_radius = top_radius
         self.bottom_radius = bottom_radius
         self.corner_radius = corner_radius
+        self.wall_profile = (wall_profile or "sem").lower()
         self.biological_pore_pdb = biological_pore_pdb
         self.bin_file_path = bin_file_path
         self.bin_file_units = bin_file_units.lower() if bin_file_units else "distance"
@@ -247,6 +260,12 @@ class VerticalMovementSEM:
         self._mesh_write_count = 0
         self.cleanup_temp_files = cleanup_temp_files
         self.verbose_output = not self.cleanup_temp_files
+        self.petsc_options = dict(DEFAULT_PETSC_OPTIONS)
+        if petsc_options:
+            self.petsc_options.update(petsc_options)
+        self.ksp_history = []  # (iterations, converged reason) of every potential solve
+        self.mesh_num_vertices = None
+        self.mesh_num_cells = None
         self.prepare_analyte = prepare_analyte
         self.analyte_prepared = False
         self.prevent_analyte_overlap = bool(prevent_analyte_overlap)
@@ -318,6 +337,10 @@ class VerticalMovementSEM:
         if self.pore_type not in ["cylindrical", "double_cone", "conical", "elliptical",
                                   "biological", "bin_file"]:
             raise ValueError("pore_type must be 'cylindrical', 'double_cone', 'conical', 'biological', or 'bin_file'")
+        if self.wall_profile not in ("sem", "sharp"):
+            raise ValueError(f"wall_profile must be 'sem' or 'sharp', got {self.wall_profile!r}")
+        if self.wall_profile == "sharp" and self.pore_type != "cylindrical":
+            raise ValueError("wall_profile 'sharp' is implemented for the cylindrical pore only")
         if self.pore_type == "bin_file":
             valid_units = ("distance", "conductivity")
             if self.bin_file_units not in valid_units:
@@ -587,6 +610,7 @@ class VerticalMovementSEM:
                 'pore_radius': self.pore_radius,
                 'membrane_half_thickness': self.membrane_thickness / 2,
                 'corner_radius': self.corner_radius,
+                'wall_profile': self.wall_profile,
             })
         elif self.pore_type == "double_cone":
             pore_kwargs.update({
@@ -966,6 +990,12 @@ class VerticalMovementSEM:
         # Define function spaces
         self.V = fem.functionspace(self.mesh, ("Lagrange", 1))  # For potential
         self.Q = fem.functionspace(self.mesh, ("DG", 0))  # For conductivity
+        tdim = self.mesh.topology.dim
+        self.mesh_num_vertices = int(self.mesh.topology.index_map(0).size_global)
+        self.mesh_num_cells = int(self.mesh.topology.index_map(tdim).size_global)
+        if self.rank == 0:
+            logger.info("Mesh: %d vertices, %d cells (%s engine)", self.mesh_num_vertices,
+                        self.mesh_num_cells, self.mesh_engine)
         
         # Define boundary conditions using DOLFINx approach
         fdim = self.mesh.topology.dim - 1
@@ -1324,6 +1354,33 @@ class VerticalMovementSEM:
         
         return conductivity
     
+    def solver_summary(self, **extra):
+        """Mesh size, PETSc iterations, options and peak memory of this run (collective over MPI).
+
+        Rank 0 also writes it to <output_prefix>_cpu_summary.json.
+        """
+        import json
+        from .utils import resource_summary
+        its = [i for i, _ in self.ksp_history]
+        summary = dict(
+            extra,
+            mesh_engine=self.mesh_engine,
+            mesh_vertices=self.mesh_num_vertices,
+            mesh_cells=self.mesh_num_cells,
+            petsc_options=self.petsc_options,
+            solves=len(self.ksp_history),
+            ksp_iterations_min=min(its) if its else None,
+            ksp_iterations_max=max(its) if its else None,
+            ksp_iterations_mean=float(np.mean(its)) if its else None,
+            ksp_not_converged=sum(1 for _, r in self.ksp_history if r <= 0),
+            **resource_summary(self.comm),
+        )
+        if self.rank == 0:
+            with open(f"{self.output_prefix}_cpu_summary.json", "w") as handle:
+                json.dump(summary, handle, indent=2, default=str)
+            logger.info("Solver summary: %s", summary)
+        return summary
+
     def solve_for_current(self, conductivity=None):
         """
         Solve FEM problem for given conductivity field and return current.
@@ -1357,18 +1414,21 @@ class VerticalMovementSEM:
             
             problem = LinearProblem(
                 self.a, self.L, bcs=self.bcs,
-                petsc_options={
-                    "ksp_type": "gmres",
-                    "pc_type": "hypre",
-                    "ksp_rtol": 1e-10,
-                    "ksp_max_it": 40000
-                },
+                petsc_options=dict(self.petsc_options),
                 petsc_options_prefix="sem_"
             )
             
             uh = problem.solve()
 
-            if self.rank == 0:
+            ksp = getattr(problem, "solver", None)
+            if ksp is not None:
+                iterations, reason = int(ksp.getIterationNumber()), int(ksp.getConvergedReason())
+                self.ksp_history.append((iterations, reason))
+                if self.rank == 0:
+                    logger.info("System solved: %d iterations, converged reason %d", iterations, reason)
+                    if reason <= 0:
+                        logger.warning("The potential solve did not converge (PETSc reason %d)", reason)
+            elif self.rank == 0:
                 logger.info("System solved")
 
             # ARBD-compatible DX export (phi + per-ion + steric), if enabled.
@@ -1627,6 +1687,7 @@ class VerticalMovementSEM:
         # Calculate final timing statistics
         simulation_time = time.time() - simulation_start_time
         total_time = time.time() - total_start_time
+        run_summary = self.solver_summary(total_time=total_time, open_pore_time=open_pore_time)
         
         # Convert to numpy arrays for statistics
         position_times = np.array(position_times)
@@ -1724,6 +1785,7 @@ class VerticalMovementSEM:
                     'solver_percentage': solver_pct
                 }
             }
+            results['solver_summary'] = run_summary
             
             # Format time for file headers
             def format_time_str(seconds):

@@ -81,6 +81,17 @@ def validate_config(config, require_analyte=True):
         logger.error("For bin_file pore, bin_file_path must be provided")
         return False
     
+    if "data_units" in config["pore_geometry"]:
+        logger.warning("pore_geometry.data_units is not read; bin files use bin_file_units "
+                       "('distance' or 'conductivity')")
+    wall_profile = str(config["pore_geometry"].get("wall_profile", "sem")).lower()
+    if wall_profile not in ("sem", "sharp"):
+        logger.error(f"Invalid wall_profile: {wall_profile}. Must be 'sem' or 'sharp'")
+        return False
+    if wall_profile == "sharp" and pore_type != "cylindrical":
+        logger.error("wall_profile 'sharp' is implemented for the cylindrical pore only")
+        return False
+
     if pore_type == "double_cone":
         pore_radius = config["pore_geometry"].get("pore_radius", 100.0)
         outer_radius = config["pore_geometry"].get("outer_radius", pore_radius * 1.5)
@@ -126,6 +137,17 @@ def validate_config(config, require_analyte=True):
     
     # Ensure defaults for optional parameters
     sim_section = config.get("simulation", {})
+    petsc_options = sim_section.get("petsc_options")
+    if petsc_options is not None:
+        if not isinstance(petsc_options, dict) or not all(isinstance(k, str) for k in petsc_options):
+            logger.error("simulation.petsc_options must be a dict of PETSc option names "
+                         "(without the 'sem_' prefix) to values")
+            return False
+        bad = [k for k, v in petsc_options.items()
+               if not (v is None or isinstance(v, (str, int, float, bool)))]
+        if bad:
+            logger.error(f"simulation.petsc_options values must be strings or numbers: {bad}")
+            return False
     if "xy_margin" not in sim_section:
         sim_section["xy_margin"] = 0.0
     else:
@@ -285,6 +307,8 @@ def print_config_summary(config):
             logger.info(f"  Pore Radius: {pore_geom.get('pore_radius', 100.0)} Å")
             if pore_geom.get("corner_radius", 0) > 0:
                 logger.info(f"  Corner Radius: {pore_geom['corner_radius']} Å")
+            if str(pore_geom.get("wall_profile", "sem")).lower() == "sharp":
+                logger.info("  Wall Profile: sharp (conductivity step at the nominal wall)")
             if "outer_radius" in pore_geom:
                 logger.info(f"  Outer Radius: {pore_geom['outer_radius']} Å")
         
