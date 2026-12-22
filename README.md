@@ -152,6 +152,7 @@ environment's `lib` folder first: `export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_
 | `--gpu-current` | `flux` | `flux`: the FEM's top-facet flux (float64, 14 iterations). `power`: dissipated power / voltage (float32, 8 iterations, 1.7-2.5x faster, within ~0.02 points of the flux) |
 | `--gpu-batch` | 64 | z positions or orientations per GPU batch |
 | `--gpu-compile` | off | `torch.compile` the solve: 2.4-3.6x faster per case after a one-off compile of 2-6 minutes per grid size |
+| `--gpu-open-iters` | 100 | CG iterations of the open-pore solve |
 | `--gpu-iters`, `--gpu-dtype`, `--gpu-device` | | override the defaults above |
 
 **Accuracy.** On 2,880 test cases (6 proteins, 4 pores, 1.0 / 1.5 / 2.0 Å grids, cutoffs 5 and
@@ -195,6 +196,40 @@ size and with the number of z positions or orientations.
 **Not supported on the GPU:** gmsh meshes (`mesh_engine: gmsh`), `use_charges`, MPI (run one
 process per GPU), and ARBD grids from `rotation_scan` (use `run` for one orientation). The GPU
 backend applies `prevent_analyte_overlap` exactly as the FEM backend does.
+
+## Solver diagnostics and benchmark options
+
+Every solve records how well it converged, how large the problem was and how much memory it used:
+
+- **GPU backend.** `gpu_timing.json` (in the `rotation_scan` output folder) or
+  `<prefix>_gpu_timing.json` (`run`, `open_pore`) holds the stage times (`prepare_s`, `open_pore_s`,
+  `sigma_s`, `solve_s`, `run_s`), the grid and cell count, the relative residual
+  ||b - A phi|| / ||b|| of the open-pore solve (`open_residual`) and of the analyte cases
+  (`max_residual`, `median_residual`; the solves run a fixed number of iterations, so this is the
+  check that they converged), the peak host memory (`peak_rss_gb`) and, on CUDA, the peak GPU memory
+  allocated and reserved by PyTorch.
+- **DOLFINx backend.** The log gives the real mesh size (vertices and cells; with gmsh this differs
+  from the reference grid) and, for every solve, the PETSc iteration count and converged reason, with a
+  warning if a solve did not converge. `<prefix>_cpu_summary.json` collects the mesh size, the PETSc
+  options, the iteration counts, the number of solves that did not converge, and the peak memory per
+  rank and over all ranks.
+
+Two config keys serve solver benchmarks:
+
+```json
+"pore_geometry": {"pore_type": "cylindrical", "pore_radius": 50.0, "membrane_thickness": 200.0,
+                  "wall_profile": "sharp"},
+"simulation":    {"petsc_options": {"ksp_type": "cg", "pc_type": "hypre", "ksp_rtol": 1e-8}}
+```
+
+- `wall_profile: "sharp"` (cylindrical pores only) replaces the SEM conductivity ramp of the membrane
+  by a step at the nominal wall, evaluated exactly at every sample point rather than interpolated
+  from a grid. Analytical results for sharp-walled pores (for example the access resistance) then
+  apply directly. The default, `"sem"`, keeps the ramp.
+- `petsc_options` overrides or adds PETSc options of the DOLFINx potential solve (prefix `sem_`;
+  defaults `ksp_type gmres`, `pc_type hypre`, `ksp_rtol 1e-10`, `ksp_max_it 40000`). The same keys
+  set through `PETSC_OPTIONS` have no effect, because DOLFINx writes its own dict over them; options
+  that are not in the dict, such as `-sem_ksp_monitor` or `-log_view`, still work there.
 
 ## Citation
 

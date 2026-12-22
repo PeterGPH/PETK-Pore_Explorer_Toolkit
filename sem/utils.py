@@ -12,6 +12,25 @@ import dolfinx.mesh as dmesh
 
 logger = logging.getLogger(__name__)
 
+def peak_rss_gb():
+    """Peak resident memory of this process in GB (ru_maxrss is in kB on Linux, bytes on macOS)."""
+    import resource
+    import sys
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 1e9 if sys.platform == "darwin" else peak * 1024 / 1e9
+
+
+def resource_summary(comm):
+    """Peak memory over the ranks of comm (collective: every rank must call it)."""
+    from mpi4py import MPI
+    peak = peak_rss_gb()
+    return {
+        "ranks": comm.size,
+        "peak_rss_gb_max_rank": comm.allreduce(peak, op=MPI.MAX),
+        "peak_rss_gb_sum_ranks": comm.allreduce(peak, op=MPI.SUM),
+    }
+
+
 def condfrac(invec):
     """
     Convert values to conductivity fractions (from original code).
