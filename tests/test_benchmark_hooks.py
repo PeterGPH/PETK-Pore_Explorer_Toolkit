@@ -98,15 +98,24 @@ def test_cpu_solve_reports_mesh_iterations_and_options(tmp_path):
 
 def test_gpu_and_cpu_agree_for_the_sharp_cylinder(tmp_path):
     pytest.importorskip("dolfinx")
-    pytest.importorskip("torch")
+    torch = pytest.importorskip("torch")
     from sem.gpu_solver import GPUSolver
     config = _config(tmp_path)
     _, i_cpu = _cpu_open_pore(config)
-    gpu = GPUSolver(config, device="cpu", prepare_analyte=False)
+    # the flux is the number the FEM backend reports: equal to solver tolerance
+    gpu = GPUSolver(config, device="cpu", prepare_analyte=False, current="flux")
+    assert (gpu.current, gpu.dtype, gpu.iters) == ("flux", torch.float64, 14)
     assert gpu.open_residual < 1e-10 and gpu.timing["open_residual"] == gpu.open_residual
     assert gpu.open_current == pytest.approx(i_cpu, rel=1e-7)
-    few = GPUSolver(config, device="cpu", prepare_analyte=False, open_iters=3)
+    few = GPUSolver(config, device="cpu", prepare_analyte=False, open_iters=3, current="flux")
     assert few.open_iters == 3 and few.open_residual > gpu.open_residual
+    # the default is the power current: the same open-pore solve, a different estimate of its current
+    power = GPUSolver(config, device="cpu", prepare_analyte=False)
+    assert (power.current, power.dtype, power.iters) == ("power", torch.float32, 8)
+    assert power.open_residual == pytest.approx(gpu.open_residual)
+    # 9.1e-4 apart on this 4 A grid; the gap shrinks with the grid (3e-7 at 1 A for eGFP in an 8 nm pore)
+    assert power.open_current == pytest.approx(i_cpu, rel=2e-3)
+    assert power.open_current != pytest.approx(gpu.open_current, rel=1e-6)
 
 
 def test_relative_residual_of_the_multigrid_cg():

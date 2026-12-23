@@ -10,10 +10,16 @@ Discretisations (`method`):
   tetrahedron (DG0, sampled at the centroid). On that mesh the P1 stiffness matrix couples a
   vertex only to its 6 axis neighbours: each tetrahedron adds -sigma_t * (area / length) / 6 to
   each of its 3 axis edges and nothing to its diagonal edges. The GPU assembles exactly that
-  7-point vertex stencil, so results agree with the FEM path to solver tolerance. The current
-  is PETK's top-face flux (sigma * d(phi)/dz over the top boundary facets).
-- "fv": cell-centred finite volumes on the box cells, harmonic-mean face conductances, current
-  from dissipated power. Faster per orientation, but a different discretisation of the model.
+  7-point vertex stencil, so the potential agrees with the FEM path to solver tolerance.
+- "fv": cell-centred finite volumes on the box cells, harmonic-mean face conductances. Faster
+  per orientation, but a different discretisation of the model.
+
+Current (`current`):
+- "power" (default): dissipated power over the voltage, solved in float32 for 8 iterations.
+- "flux" (fem only): PETK's top-face flux (sigma * d(phi)/dz over the top boundary facets), the
+  number the FEM backend reports, solved in float64 for 14 iterations. Use it to compare with
+  the FEM backend to solver tolerance; converged, it differs from the power current by a
+  discretisation-level amount (see GPUSolver.__init__).
 
 Solver: conjugate gradients preconditioned with a multigrid V-cycle (Galerkin coarse operators
 on blocks of 2 unknowns per axis, overcorrected coarse-grid correction, weighted Jacobi
@@ -471,13 +477,16 @@ class GPUSolver:
                  compile=False, method="fem", current=None, prepare_analyte=True):
         if method not in ("fem", "fv"):
             raise ValueError("method must be 'fem' or 'fv'")
-        current = current or ("flux" if method == "fem" else "power")
+        current = current or "power"
         if current not in ("flux", "power") or (method == "fv" and current == "flux"):
-            raise ValueError("current must be 'flux' (fem only) or 'power'")
-        # The flux reads phi next to the top electrode, where it is within ~0.1 % of the voltage,
-        # so its error is ~1e4 times the potential error there: it needs a float64 solve (14
-        # iterations: <= 2e-4 blockade points on the test set). The power current is quadratic
-        # in the error and reaches <= 1e-3 points in float32 within 8 iterations.
+            raise ValueError("current must be 'power' or 'flux' (fem only)")
+        # The power current is quadratic in the potential error: 8 float32 iterations stay within
+        # 4.4e-4 blockade points of its converged value at 2-1 A grids (1.4e-3 at 0.75-0.5 A) on
+        # the eGFP benchmark. The flux reads phi next to the top electrode, where it is within
+        # ~0.1 % of the voltage, so its error is ~1e4 times the potential error there: it needs a
+        # float64 solve, and 14 iterations still leave up to 0.013 points. Converged, the two
+        # currents differ by a discretisation-level amount (at most 0.014 points at 2 A, 0.007 at
+        # 1 A; open pore within 3e-6) and have the same grid error.
         if dtype is None:
             dtype = torch.float64 if current == "flux" else torch.float32
         if iters is None:
