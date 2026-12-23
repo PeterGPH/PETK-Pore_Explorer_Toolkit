@@ -135,9 +135,9 @@ around its main diagonal. On that mesh the P1 stiffness matrix couples each vert
 axis neighbours: an axis edge gets (area / length) / 6 times the sum of the conductivity of the 6
 tetrahedra around it, and the diagonal edges get exactly zero. The GPU builds that stencil
 directly, samples the conductivity at the tetrahedron centroids with the FEM's own rule (pore
-interpolator, nearest atom centre within `cutoff`, conductivity model), and reports the same
-top-facet flux. It solves with multigrid-preconditioned conjugate gradients from the open-pore
-solution.
+interpolator, nearest atom centre within `cutoff`, conductivity model). It solves with
+multigrid-preconditioned conjugate gradients from the open-pore solution. By default it reports the
+current from the dissipated power; `--gpu-current flux` reports the FEM's own top-facet flux.
 
 **Install.** Add PyTorch with the CUDA build for your GPU to the solver environment, e.g.
 `pip install torch --index-url https://download.pytorch.org/whl/cu128` (the `gpu` extra in
@@ -149,16 +149,23 @@ environment's `lib` folder first: `export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_
 | option | default | meaning |
 |---|---|---|
 | `--gpu-method` | `fem` | `fem`: the FEM above. `fv`: cell-centred finite volumes (faster, but a different discretisation: 0.2-0.45 blockade points above the FEM at 1 Å) |
-| `--gpu-current` | `flux` | `flux`: the FEM's top-facet flux (float64, 14 iterations). `power`: dissipated power / voltage (float32, 8 iterations, 1.7-2.5x faster, within ~0.02 points of the flux) |
+| `--gpu-current` | `power` | `power`: dissipated power / voltage (float32, 8 iterations). `flux`: the FEM's top-facet flux (float64, 14 iterations; 1.2-2.5x slower). Converged, the two differ by at most 0.014 blockade points and have the same grid error |
 | `--gpu-batch` | 64 | z positions or orientations per GPU batch |
 | `--gpu-compile` | off | `torch.compile` the solve: 2.4-3.6x faster per case after a one-off compile of 2-6 minutes per grid size |
 | `--gpu-open-iters` | 100 | CG iterations of the open-pore solve |
 | `--gpu-iters`, `--gpu-dtype`, `--gpu-device` | | override the defaults above |
 
-**Accuracy.** On 2,880 test cases (6 proteins, 4 pores, 1.0 / 1.5 / 2.0 Å grids, cutoffs 5 and
-6 Å) the GPU blockade agrees with the DOLFINx backend to 7e-5 points on average and 0.009 points at
-worst, and the open-pore current to 2e-7. `tests/test_gpu_solver.py` checks the stencil against an
-element-by-element assembly, the potential interpolation, and the conductivity rule.
+**Accuracy.** With `--gpu-current flux`, on 2,880 test cases (6 proteins, 4 pores, 1.0 / 1.5 / 2.0 Å
+grids, cutoffs 5 and 6 Å) the GPU blockade agrees with the DOLFINx backend to 7e-5 points on average
+and 0.009 points at worst, and the open-pore current to 2e-7. The default power current is a
+different estimate of the same current: on an eGFP benchmark (5 orientations at 2 positions in an 8
+nm cylinder, 160 Å box) its 8 float32 iterations stay within 4.4e-4 points of its converged value at
+2-1 Å (1.4e-3 at 0.75 and 0.5 Å), against up to 0.013 points for the flux's 14 float64 iterations.
+Converged, its blockade lies 3e-4 to 5e-4 points above the flux's on average (at most 0.014 points
+apart at 2 Å and 0.007 at 1 Å), the open-pore currents agree to 3e-6, and both currents have the
+same grid error (-0.026 points at 1 Å against a 0.5 Å reference). `tests/test_gpu_solver.py` checks
+the stencil against an element-by-element assembly, the potential interpolation, and the
+conductivity rule.
 
 **Speed and memory** (12 nm box, one A100, batch 64; the DOLFINx backend as one process):
 
@@ -168,9 +175,11 @@ element-by-element assembly, the potential interpolation, and the conductivity r
 | 1.5 Å | 8.3 s | 17 ms (480x) | 5.2 ms (1,600x) | 6.2 GB / 1.6 GB | 1.9 GB / 1.5 GB |
 | 2 Å | 2.8 s | 7.9 ms (350x) | 2.8 ms (1,000x) | 2.6 GB / 0.7 GB | 1.0 GB / 1.4 GB |
 
-Times are per orientation. GPU memory is the PyTorch peak allocation (the caching allocator reserves about
-1.6 times more) and grows about linearly with `--gpu-batch`; batch 16 is within 5 % of batch 64's speed
-at 1 Å. One orientation at a time (batch 1) takes 80-135 ms, because kernel launches dominate.
+Times are per orientation, with `--gpu-current flux`; the default power current took 0.85x (2 Å) to
+0.40x (1 Å) of the flux time per case on an RTX 3090. GPU memory is the PyTorch peak allocation (the
+caching allocator reserves about 1.6 times more) and grows about linearly with `--gpu-batch`; batch
+16 is within 5 % of batch 64's speed at 1 Å. One orientation at a time (batch 1) takes 80-135 ms,
+because kernel launches dominate.
 
 **Benchmark.** `sem/scripts/benchmark_gpu.py` runs `open_pore`, `run` and `rotation_scan` on both
 backends through the CLI and compares the outputs (default workload: `petk/Demo/config.json`):
@@ -180,8 +189,8 @@ python -m sem.scripts.benchmark_gpu --out gpu_benchmark               # demo gri
 python -m sem.scripts.benchmark_gpu --grid 2.5 --out gpu_benchmark_2p5
 ```
 
-Reference output (one A100; the DOLFINx backend as one process on the same node; wall-clock
-times including process start-up; 1AOI nucleosome, 30 nm box):
+Reference output (one A100, `--gpu-current flux`; the DOLFINx backend as one process on the same
+node; wall-clock times including process start-up; 1AOI nucleosome, 30 nm box):
 
 | grid | mode | cases | DOLFINx | GPU | speed-up | max abs(d blockade) |
 |---|---|---|---|---|---|---|

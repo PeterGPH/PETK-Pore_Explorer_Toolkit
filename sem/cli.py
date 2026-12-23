@@ -246,9 +246,9 @@ def _add_backend_arguments(parser: argparse.ArgumentParser):
     parser.add_argument('--gpu-method', choices=['fem', 'fv'], default='fem',
                         help='fem: the same P1 finite elements as the FEM backend (default); '
                              'fv: cell-centred finite volumes (faster, different discretisation)')
-    parser.add_argument('--gpu-current', choices=['flux', 'power'], default=None,
-                        help='flux: top-facet flux as the FEM backend reports it (fem default); '
-                             'power: dissipated power / voltage (fv default)')
+    parser.add_argument('--gpu-current', choices=['power', 'flux'], default=None,
+                        help='power: dissipated power / voltage (default); '
+                             'flux: top-facet flux as the FEM backend reports it (fem only)')
     parser.add_argument('--gpu-compile', action='store_true',
                         help='Compile the GPU solve with torch.compile (faster after a one-off compile)')
 
